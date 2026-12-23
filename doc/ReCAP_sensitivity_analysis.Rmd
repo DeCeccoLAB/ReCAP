@@ -1,0 +1,1272 @@
+---
+title: "ReCAP sensitivity analysis"
+author: ""
+date: ""
+output:
+  BiocStyle::html_document:
+    toc: true
+    toc_float: true
+---
+<style>
+.main-container, .container-fluid { max-width: 100% !important; }
+.figure, .html-widget { display: block; clear: both; width: 100% !important;
+  max-width: 100% !important; margin: 1.5em auto 2em auto !important; }
+.figure img { display: block; width: 100% !important; max-width: 100% !important;
+  height: auto !important; margin: 0 auto; }
+.dataTables_wrapper { width: 100% !important; clear: both; }
+</style>
+
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  collapse = TRUE, comment = "#>", warning = FALSE, message = FALSE,
+  # Keep raster dimensions below ImageMagick's common 4095-pixel limit.
+  # The HTML displays each image at full available width, so 120 dpi is enough.
+  dev = "png", dpi = 120, fig.retina = 1,
+  fig.width = 12, fig.height = 8,
+  fig.align = "center", out.width = "100%"
+)
+
+library(ReCAP)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(purrr)
+library(knitr)
+library(stats)
+library(utils)
+
+# Print data frames without an additional row-name column in HTML tables.
+kable_clean <- function(x, ...) knitr::kable(x, row.names = FALSE, ...)
+
+
+# -----------------------------------------------------------------------------
+# USER SETTINGS
+# -----------------------------------------------------------------------------
+RUN_UNSUPERVISED <- TRUE
+RUN_SUPERVISED   <- TRUE
+
+# Set to FALSE for a quick pilot run (baseline + a reduced set of scenarios).
+RUN_FULL_GRID <- TRUE
+
+# Reset the R random-number generator to this value before every scenario.
+# This makes stochastic steps reproducible and gives each scenario the same
+# starting random-number state (provided the ReCAP functions use R RNG).
+RANDOM_SEED <- 42
+
+# The example precomputed Bulk2Space output distributed with ReCAP.
+BULK2SPACE_DIR <- system.file(
+  "extdata", "example_bulk2space_output", package = "ReCAP"
+)
+
+# Results are written here. Each scenario receives its own copy of the input
+# directory, preventing outputs from different runs from overwriting each other.
+RESULTS_DIR <- file.path(getwd(), "ReCAP_sensitivity_results")
+dir.create(RESULTS_DIR, recursive = TRUE, showWarnings = FALSE)
+
+if (!nzchar(BULK2SPACE_DIR) || !dir.exists(BULK2SPACE_DIR)) {
+  stop("Cannot find the example_bulk2space_output directory. Set BULK2SPACE_DIR manually.")
+}
+```
+
+# Aim and design
+
+This document evaluates how the ReCAP results change when one analysis parameter at a time is modified while all remaining parameters are kept at their reference values (*one-factor-at-a-time*, OFAT). The analysis uses `input_mode = "existing"`, so the computationally intensive Bulk2Space reconstruction is not repeated. Both the unsupervised and supervised ReCAP workflows can be evaluated.
+
+The analysis focuses on the parameters that can alter spatial niche inference, regional similarity, conserved-region detection, and (for the unsupervised workflow) sample grouping.
+
+A fixed R random seed is set before each scenario; this controls R-based stochastic steps, but reproducibility also depends on whether ReCAP uses other random-number sources or parallel backends. Similarity scores obtained with different `similarity_method` definitions should not automatically be treated as directly equivalent; compare them only after checking how each score is defined.
+
+# Baseline configuration
+
+```{r baseline-config}
+base_config <- list(
+  run_niche = TRUE,
+  k_knn = 20,
+  k_clusters = 8,
+  n_grid = 10,
+  similarity_method = "combined",
+  similarity_threshold = 0.80,
+  threshold_global = 0.70,
+  w_cell = 0.50,
+  w_niche = 0.50
+)
+
+kable_clean(
+  data.frame(
+    Parameter = names(base_config),
+    Baseline = vapply(base_config, function(x) paste(x, collapse = ", "), character(1))
+  ),
+  caption = "Reference parameter configuration"
+)
+```
+
+# Supervised sample labels
+
+The labels below reproduce the High_Cl3/Low_Cl3 example in the workflow vignette. If a different cohort or grouping is being analysed, replace this table with the corresponding sample identifiers and labels. Sample identifiers must match the names used in the Bulk2Space output.
+
+```{r sample-labels}
+cl3_labels <- data.frame(
+  UniqueID = c(
+    "100896670175_E", "100896670175_B", "100896670186_A",
+    "100896670094_D", "100896670177_D", "100896670177_G",
+    "100896670181_A", "100896670177_A", "100896670094_G",
+    "100896670186_G", "100896670186_I", "100896670166_K",
+    "100896670175_H", "100896670181_D", "100896670106_I",
+    "100896670106_B", "100896670186_K", "100896670106_E",
+    "100896670181_J"
+  ),
+  Cl3 = c(
+    0.174089755, 0.222989556, 0.299947508, 0.211918624,
+    0.179953214, 0.102425168, 0.102945082, 0.324888344,
+    0.176171959, 0.185364350, 0.077943035, 0.217089644,
+    0.244085880, 0.026740846, 0.079131323, 0.039705074,
+    0.079500874, 0.141719218, 0.100740121
+  ),
+  stringsAsFactors = FALSE
+)
+
+median_cl3 <- stats::median(cl3_labels$Cl3)
+cl3_labels$Group <- ifelse(cl3_labels$Cl3 >= median_cl3, "High_Cl3", "Low_Cl3")
+sample_labels <- setNames(cl3_labels$Group, cl3_labels$UniqueID)
+
+kable_clean(cl3_labels, digits = 3)
+```
+
+# Sensitivity scenarios
+
+Each scenario changes one parameter relative to the baseline. The `run_niche = FALSE` scenario necessarily uses `similarity_method = "cell"`, because niche-based or combined similarity cannot be evaluated without inferred niches. It changes two settings and is therefore a separate workflow comparison, not an OFAT scenario. It is excluded from parameter-specific plots and should be interpreted separately from the one-parameter-at-a-time results.
+
+The weights are changed in complementary pairs so that `w_cell + w_niche = 1` in every combined-similarity scenario.
+
+```{r scenarios}
+make_scenarios <- function(full = TRUE) {
+  vals <- if (full) {
+    list(
+      k_knn = c(10, 15, 30, 40),
+      k_clusters = c(4, 6, 10, 12),
+      n_grid = c(5, 8, 12, 15),
+      similarity_threshold = c(0.70, 0.75, 0.85, 0.90),
+      threshold_global = c(0.60, 0.65, 0.75, 0.80)
+    )
+  } else {
+    list(
+      k_knn = c(10, 30),
+      k_clusters = c(4, 12),
+      n_grid = c(5, 15),
+      similarity_threshold = c(0.70, 0.90),
+      threshold_global = c(0.60, 0.80)
+    )
+  }
+
+  out <- list()
+  add <- function(id, parameter, value, changes) {
+    out[[length(out) + 1L]] <<- list(
+      scenario = id, parameter = parameter, value = as.character(value),
+      changes = changes
+    )
+  }
+
+  add("baseline", "baseline", "reference", list())
+  add("no_niches_cell_only", "run_niche + similarity_method", "FALSE + cell",
+      list(run_niche = FALSE, similarity_method = "cell"))
+
+  for (v in vals$k_knn) add(paste0("k_knn_", v), "k_knn", v, list(k_knn = v))
+  for (v in vals$k_clusters) add(paste0("k_clusters_", v), "k_clusters", v,
+                                  list(k_clusters = v))
+  for (v in vals$n_grid) add(paste0("n_grid_", v), "n_grid", v, list(n_grid = v))
+
+  add("method_cell", "similarity_method", "cell", list(similarity_method = "cell"))
+  add("method_niche", "similarity_method", "niche", list(similarity_method = "niche"))
+
+  for (v in c(0.25, 0.75)) {
+    add(paste0("weights_cell_", v), "w_cell / w_niche", paste0(v, " / ", 1-v),
+        list(w_cell = v, w_niche = 1-v))
+  }
+  for (v in vals$similarity_threshold) {
+    add(paste0("similarity_threshold_", v), "similarity_threshold", v,
+        list(similarity_threshold = v))
+  }
+  for (v in vals$threshold_global) {
+    add(paste0("threshold_global_", v), "threshold_global", v,
+        list(threshold_global = v))
+  }
+  out
+}
+
+scenarios <- make_scenarios(RUN_FULL_GRID)
+scenario_table <- bind_rows(lapply(scenarios, function(x) {
+  data.frame(scenario = x$scenario, parameter = x$parameter, value = x$value)
+}))
+kable_clean(scenario_table, caption = "Scenarios included in the sensitivity analysis")
+```
+
+# Helper functions
+
+The functions below collect comparable, high-level metrics from each returned ReCAP object. They deliberately retain the complete result objects as RDS files, so that additional metrics can be extracted later without rerunning the pipelines.
+
+```{r helpers}
+count_items <- function(x) {
+  if (is.null(x)) return(NA_integer_)
+  if (is.data.frame(x) || is.matrix(x)) return(as.integer(nrow(x)))
+  if (is.list(x) || is.atomic(x)) return(as.integer(length(x)))
+  NA_integer_
+}
+
+numeric_values <- function(x) {
+  if (is.null(x)) return(numeric())
+  if (is.matrix(x) || is.data.frame(x)) {
+    keep <- vapply(as.data.frame(x), is.numeric, logical(1))
+    if (!any(keep)) return(numeric())
+    return(unlist(x[, keep, drop = FALSE], use.names = FALSE))
+  }
+  if (is.numeric(x)) return(as.numeric(x))
+  if (is.list(x)) return(unlist(lapply(x, numeric_values), use.names = FALSE))
+  numeric()
+}
+
+similarity_values <- function(x) {
+  if (is.null(x)) return(numeric())
+  if (is.matrix(x)) return(as.numeric(x))
+  if (is.data.frame(x)) {
+    # Prefer explicitly named similarity/score columns, avoiding numeric IDs,
+    # coordinates, and other unrelated fields in tabular outputs.
+    idx <- grep("similarity|similarities|score", names(x), ignore.case = TRUE)
+    if (!length(idx)) return(numeric())
+    keep <- idx[vapply(x[idx], is.numeric, logical(1))]
+    if (!length(keep)) return(numeric())
+    return(unlist(x[keep], use.names = FALSE))
+  }
+  if (is.numeric(x)) return(as.numeric(x))
+  if (is.list(x)) return(unlist(lapply(x, similarity_values), use.names = FALSE))
+  numeric()
+}
+
+safe_mean <- function(x) {
+  z <- similarity_values(x)
+  if (!length(z)) NA_real_ else mean(z, na.rm = TRUE)
+}
+
+safe_median <- function(x) {
+  z <- similarity_values(x)
+  if (!length(z)) NA_real_ else stats::median(z, na.rm = TRUE)
+}
+
+safe_sd <- function(x) {
+  z <- similarity_values(x)
+  if (length(z) < 2) NA_real_ else stats::sd(z, na.rm = TRUE)
+}
+
+
+# Extract only columns that explicitly represent similarity values.
+extract_similarity_values <- function(x) {
+  if (is.null(x)) return(numeric())
+
+  if (is.data.frame(x) || is.matrix(x)) {
+    tab <- as.data.frame(x)
+    candidates <- grep("similarity|similarities|^sim$|score",
+                       names(tab), ignore.case = TRUE, value = TRUE)
+    candidates <- candidates[vapply(tab[candidates], is.numeric, logical(1))]
+    if (!length(candidates)) return(numeric())
+
+    # Prefer the exact similarity column when present; otherwise use the
+    # explicitly named similarity/score columns.
+    exact <- intersect(c("similarity", "sample_similarity",
+                         "region_similarity", "similarity_score"), candidates)
+    use <- if (length(exact)) exact[1] else candidates[1]
+    return(as.numeric(tab[[use]]))
+  }
+
+  if (is.numeric(x)) return(as.numeric(x))
+  numeric()
+}
+
+safe_similarity_mean <- function(x) {
+  z <- extract_similarity_values(x)
+  z <- z[is.finite(z)]
+  if (!length(z)) NA_real_ else mean(z)
+}
+
+safe_similarity_median <- function(x) {
+  z <- extract_similarity_values(x)
+  z <- z[is.finite(z)]
+  if (!length(z)) NA_real_ else stats::median(z)
+}
+
+safe_similarity_sd <- function(x) {
+  z <- extract_similarity_values(x)
+  z <- z[is.finite(z)]
+  if (length(z) < 2) NA_real_ else stats::sd(z)
+}
+
+summarise_result <- function(res, workflow, scenario, parameter, value) {
+  conserved <- res$conserved_regions
+  conserved_tab <- if (is.data.frame(conserved) || is.matrix(conserved)) {
+    as.data.frame(conserved)
+  } else {
+    data.frame()
+  }
+
+  n_unique_regions <- if ("region_id" %in% names(conserved_tab)) {
+    dplyr::n_distinct(conserved_tab$region_id, na.rm = TRUE)
+  } else {
+    NA_integer_
+  }
+
+  # This score exists in the supervised result only. In the unsupervised
+  # object the analogous field is mean_similarity, which is kept separate.
+  mean_conservation <- if (
+    "conservation_score" %in% names(conserved_tab) &&
+    is.numeric(conserved_tab$conservation_score)
+  ) {
+    z <- conserved_tab$conservation_score
+    if (any(is.finite(z))) mean(z, na.rm = TRUE) else NA_real_
+  } else {
+    NA_real_
+  }
+
+  mean_conserved_region_similarity <- if (
+    workflow == "unsupervised" &&
+    "mean_similarity" %in% names(conserved_tab) &&
+    is.numeric(conserved_tab$mean_similarity)
+  ) {
+    z <- conserved_tab$mean_similarity
+    if (any(is.finite(z))) mean(z, na.rm = TRUE) else NA_real_
+  } else {
+    NA_real_
+  }
+
+  n_region_similarity <- NA_integer_
+  n_sample_similarity <- NA_integer_
+  mean_region_similarity <- median_region_similarity <- sd_region_similarity <- NA_real_
+  mean_sample_similarity <- median_sample_similarity <- NA_real_
+  n_groups <- NA_integer_
+
+  if (identical(workflow, "unsupervised")) {
+    region_sim <- res$region_similarity
+    if (is.data.frame(region_sim) || is.matrix(region_sim)) {
+      n_region_similarity <- as.integer(nrow(region_sim))
+      mean_region_similarity <- safe_similarity_mean(region_sim)
+      median_region_similarity <- safe_similarity_median(region_sim)
+      sd_region_similarity <- safe_similarity_sd(region_sim)
+    }
+
+    sample_sim <- res$sample_similarity
+    pairwise <- if (is.list(sample_sim)) sample_sim$pairwise else NULL
+    if (is.data.frame(pairwise) || is.matrix(pairwise)) {
+      n_sample_similarity <- as.integer(nrow(pairwise))
+      mean_sample_similarity <- safe_similarity_mean(pairwise)
+      median_sample_similarity <- safe_similarity_median(pairwise)
+    }
+
+    connected <- if (is.list(res$sample_groups)) {
+      res$sample_groups$connected_groups
+    } else {
+      NULL
+    }
+    if (is.data.frame(connected) || is.matrix(connected)) {
+      n_groups <- as.integer(nrow(connected))
+    }
+
+  } else if (identical(workflow, "supervised")) {
+    groups <- res$sample_groups
+    if (is.list(groups)) {
+      n_groups <- as.integer(sum(lengths(groups) > 0))
+    }
+    # Region/sample similarity tables are not returned by the supervised
+    # pipeline; their corresponding metrics correctly remain NA.
+  }
+
+  data.frame(
+    workflow = workflow,
+    scenario = scenario,
+    parameter = parameter,
+    value = value,
+    n_samples = count_items(res$samples),
+    n_cell_region_vectors = count_items(res$region_vectors_cell),
+    n_niche_region_vectors = count_items(res$region_vectors_niche),
+    n_region_similarity_entries = n_region_similarity,
+    n_sample_similarity_entries = n_sample_similarity,
+    n_conserved_region_entries = count_items(conserved),
+    n_unique_conserved_regions = n_unique_regions,
+    n_groups = n_groups,
+    mean_region_similarity = mean_region_similarity,
+    median_region_similarity = median_region_similarity,
+    sd_region_similarity = sd_region_similarity,
+    mean_sample_similarity = mean_sample_similarity,
+    median_sample_similarity = median_sample_similarity,
+    mean_conservation_score = mean_conservation,
+    mean_conserved_region_similarity = mean_conserved_region_similarity,
+    stringsAsFactors = FALSE
+  )
+}
+
+# Keep the underlying metrics numeric/NA for calculations, but display missing
+# workflow-specific metrics explicitly instead of as visually empty cells.
+make_metrics_datatable <- function(x, caption) {
+  display <- x
+  numeric_cols <- names(display)[vapply(display, is.numeric, logical(1))]
+  for (nm in numeric_cols) {
+    display[[nm]] <- ifelse(
+      is.na(display[[nm]]), "N/A",
+      format(round(display[[nm]], 3), nsmall = 0, trim = TRUE)
+    )
+  }
+  DT::datatable(
+    display,
+    rownames = FALSE,
+    extensions = "Buttons",
+    options = list(
+      scrollX = TRUE, scrollCollapse = TRUE, pageLength = 10,
+      autoWidth = TRUE, dom = "Bfrtip",
+      buttons = c("copy", "csv", "excel"),
+      ordering = TRUE, searching = TRUE,
+      columnDefs = list(list(className = "dt-center", targets = "_all"))
+    ),
+    filter = "none",
+    caption = caption,
+    width = "100%"
+  )
+}
+
+make_metrics_datatable <- function(x, caption) {
+
+  # Remove columns containing only NA values
+  keep_cols <- vapply(x, function(col) {
+    !all(is.na(col))
+  }, logical(1))
+
+  display <- x[, keep_cols, drop = FALSE]
+
+  # Display remaining missing values as N/A
+  numeric_cols <- names(display)[vapply(display, is.numeric, logical(1))]
+
+  for (nm in numeric_cols) {
+    display[[nm]] <- ifelse(
+      is.na(display[[nm]]), "N/A",
+      format(round(display[[nm]], 3), nsmall = 0, trim = TRUE)
+    )
+  }
+
+  DT::datatable(
+    display,
+    rownames = FALSE,
+    extensions = "Buttons",
+    options = list(
+      scrollX = TRUE,
+      scrollCollapse = TRUE,
+      pageLength = 10,
+      autoWidth = TRUE,
+      dom = "Bfrtip",
+      buttons = c("copy", "csv", "excel"),
+      ordering = TRUE,
+      searching = TRUE,
+      columnDefs = list(
+        list(className = "dt-center", targets = "_all")
+      )
+    ),
+    filter = "none",
+    caption = caption,
+    width = "100%"
+  )
+}
+
+run_one_scenario <- function(workflow, scenario_info) {
+  scenario_id <- scenario_info$scenario
+  message("Running ", workflow, " / ", scenario_id)
+
+  # Each run gets an independent copy of the precomputed input files.
+  run_dir <- file.path(RESULTS_DIR, workflow, scenario_id)
+  dir.create(run_dir, recursive = TRUE, showWarnings = FALSE)
+  input_files <- list.files(BULK2SPACE_DIR, full.names = TRUE, all.files = TRUE,
+                            no.. = TRUE)
+  if (!length(input_files)) stop("No files found in BULK2SPACE_DIR: ", BULK2SPACE_DIR)
+  copied <- file.copy(input_files, run_dir, recursive = TRUE, overwrite = TRUE)
+  if (!any(copied)) stop("Could not copy the input files to: ", run_dir)
+
+  cfg <- utils::modifyList(base_config, scenario_info$changes)
+
+  # Reinitialise the RNG for every scenario to improve reproducibility.
+  set.seed(RANDOM_SEED)
+
+  common_args <- c(cfg, list(
+    out_dir = run_dir,
+    input_mode = "existing",
+    run_plot_samples = FALSE,
+    run_plot_groups = FALSE,
+    plot_show = FALSE,
+    plot_save = FALSE
+  ))
+
+  if (workflow == "unsupervised") {
+    fun <- ReCAP::run_unsupervised_pipeline
+    # This plotting switch belongs to the unsupervised workflow.
+    common_args$run_plot_group_composition <- FALSE
+  } else {
+    fun <- ReCAP::run_supervised_pipeline
+    common_args$sample_labels <- sample_labels
+
+    # The supervised example in the supplied vignette does not expose
+    # these unsupervised/conservation-threshold arguments.
+    common_args$threshold_global <- NULL
+    common_args$similarity_threshold <- NULL
+  }
+
+  result <- tryCatch(
+    do.call(fun, common_args),
+    error = function(e) {
+      message("FAILED: ", conditionMessage(e))
+      structure(list(error = conditionMessage(e)), class = "recap_sensitivity_error")
+    }
+  )
+
+  saveRDS(result, file = file.path(run_dir, paste0("result_", scenario_id, ".rds")))
+
+  if (inherits(result, "recap_sensitivity_error")) {
+    return(list(
+      result = result,
+      metrics = data.frame(workflow = workflow, scenario = scenario_id,
+                           parameter = scenario_info$parameter,
+                           value = scenario_info$value, status = result$error)
+    ))
+  }
+
+  metrics <- summarise_result(result, workflow, scenario_id,
+                              scenario_info$parameter, scenario_info$value)
+  metrics$status <- "OK"
+  list(result = result, metrics = metrics)
+}
+```
+
+# Run the unsupervised sensitivity analysis
+
+The unsupervised workflow includes `threshold_global`, which controls the sample-level similarity threshold used for connecting samples during group identification.
+
+```{r run-unsupervised, eval=TRUE}
+unsupervised_runs <- list()
+if (RUN_UNSUPERVISED) {
+  unsupervised_runs <- lapply(scenarios, function(s) {
+    run_one_scenario("unsupervised", s)
+  })
+}
+
+unsupervised_metrics <- if (length(unsupervised_runs)) {
+  bind_rows(lapply(unsupervised_runs, `[[`, "metrics"))
+} else data.frame()
+
+if (nrow(unsupervised_metrics)) {
+
+  write.csv(
+    unsupervised_metrics,
+    file.path(RESULTS_DIR, "unsupervised_sensitivity_metrics.csv"),
+    row.names = FALSE
+  )
+
+  make_metrics_datatable(unsupervised_metrics, "Unsupervised sensitivity analysis metrics")
+}
+```
+
+# Run the supervised sensitivity analysis
+
+The supervised workflow uses predefined sample groups through `sample_labels`.
+
+```{r run-supervised, eval=TRUE}
+supervised_scenarios <- Filter(
+  function(s) !s$parameter %in% c("threshold_global", "similarity_threshold"),
+  scenarios
+)
+
+supervised_runs <- list()
+if (RUN_SUPERVISED) {
+  supervised_runs <- lapply(supervised_scenarios, function(s) {
+    run_one_scenario("supervised", s)
+  })
+}
+
+supervised_metrics <- if (length(supervised_runs)) {
+  bind_rows(lapply(supervised_runs, `[[`, "metrics"))
+} else data.frame()
+
+if (nrow(supervised_metrics)) {
+
+  write.csv(
+    supervised_metrics,
+    file.path(RESULTS_DIR, "supervised_sensitivity_metrics.csv"),
+    row.names = FALSE
+  )
+
+  make_metrics_datatable(supervised_metrics, "Supervised sensitivity analysis metrics")
+}
+```
+
+# Compare each scenario with the baseline
+
+The tables below report the difference from the baseline for the main count-based metrics. These differences make it easier to identify parameters that have a substantial effect on the number of inferred groups, region-level similarity entries, and conserved-region entries. A positive or negative difference is not automatically better or worse; interpretation depends on the biological question and on the intended stringency of the method.
+
+```{r baseline-comparison}
+compare_to_baseline <- function(metrics) {
+  if (!nrow(metrics) || !"status" %in% names(metrics)) return(data.frame())
+  ok <- metrics %>% dplyr::filter(status == "OK")
+  ref <- ok %>% dplyr::filter(scenario == "baseline")
+  if (nrow(ref) != 1) return(data.frame())
+
+  metric_cols <- c(
+    "n_groups", "n_conserved_region_entries", "n_unique_conserved_regions",
+    "n_region_similarity_entries", "n_sample_similarity_entries",
+    "mean_region_similarity", "mean_sample_similarity",
+    "mean_conservation_score", "mean_conserved_region_similarity"
+  )
+  metric_cols <- intersect(metric_cols, names(ok))
+
+  ok %>%
+    dplyr::select(workflow, scenario, parameter, value, dplyr::all_of(metric_cols)) %>%
+    dplyr::mutate(dplyr::across(dplyr::all_of(metric_cols),
+                  ~ .x - ref[[dplyr::cur_column()]][1],
+                  .names = "delta_{.col}"))
+}
+
+unsupervised_comparison <- compare_to_baseline(unsupervised_metrics)
+supervised_comparison <- compare_to_baseline(supervised_metrics)
+
+# Display unsupervised comparison table
+if (nrow(unsupervised_comparison)) {
+
+  make_metrics_datatable(unsupervised_comparison, "Unsupervised: difference from baseline")
+}
+
+
+# Display supervised comparison table
+if (nrow(supervised_comparison)) {
+
+  make_metrics_datatable(supervised_comparison, "Supervised: difference from baseline")
+}
+```
+
+# Visualise parameter effects
+
+The following plots show how the principal output metrics vary across scenarios. Since parameters have different scales and units, scenarios are labelled by parameter and tested value rather than plotted on a common numeric x-axis.
+
+```{r sensitivity-plots, fig.width=25, fig.height=17, dpi=150, fig.retina=1, out.width="100%", fig.align="center"}
+plot_sensitivity <- function(metrics, workflow_label) {
+  if (!nrow(metrics) || !"status" %in% names(metrics)) return(NULL)
+
+  ok <- metrics %>% dplyr::filter(status == "OK")
+  if (!nrow(ok)) {
+    warning("No successful ", workflow_label,
+            " runs are available for plotting. Check the 'status' column.")
+    return(NULL)
+  }
+
+  metric_candidates <- c(
+    "n_unique_conserved_regions", "n_conserved_region_entries",
+    "n_groups", "mean_region_similarity", "mean_conservation_score", "mean_conserved_region_similarity"
+  )
+  available_metrics <- intersect(metric_candidates, names(ok))
+  if (!length(available_metrics)) return(NULL)
+
+  # Exclude the baseline and the combined no-niche workflow comparison from
+  # the parameter-specific panels. The baseline is shown as a reference line.
+  plot_data <- ok %>%
+    dplyr::filter(scenario != "baseline",
+                  scenario != "no_niches_cell_only") %>%
+    dplyr::select(scenario, parameter, value,
+                  dplyr::all_of(available_metrics)) %>%
+    tidyr::pivot_longer(
+      cols = dplyr::all_of(available_metrics),
+      names_to = "metric", values_to = "metric_value"
+    ) %>%
+    dplyr::filter(is.finite(metric_value)) %>%
+    dplyr::mutate(
+      parameter = factor(parameter, levels = unique(parameter)),
+      metric = factor(metric, levels = available_metrics),
+      scenario_label = paste0(value)
+    )
+
+  baseline_lines <- ok %>%
+    dplyr::filter(scenario == "baseline") %>%
+    dplyr::select(dplyr::all_of(available_metrics)) %>%
+    tidyr::pivot_longer(
+      cols = dplyr::everything(),
+      names_to = "metric", values_to = "baseline_value"
+    ) %>%
+    tidyr::crossing(parameter = unique(plot_data$parameter)) %>%
+    dplyr::filter(is.finite(baseline_value))
+
+  if (!nrow(plot_data)) return(NULL)
+
+  ggplot(plot_data, aes(x = scenario_label, y = metric_value)) +
+    geom_hline(
+      data = baseline_lines,
+      aes(yintercept = baseline_value),
+      linetype = "dashed", colour = "grey45",
+      inherit.aes = FALSE
+    ) +
+    geom_point(size = 3) +
+    facet_grid(metric ~ parameter, scales = "free", space = "free_x") +
+    labs(
+      title = paste(workflow_label, "sensitivity analysis"),
+      subtitle = "Dashed lines indicate the baseline value; the no-niche workflow comparison is excluded from these parameter-specific panels and remains in the tables.",
+      x = "Tested parameter value", y = "Metric value"
+    ) +
+    theme_bw() +
+    theme(
+      axis.text.x = element_text(angle = 45, hjust = 1, size = 9),
+      axis.text.y = element_text(size = 9),
+      strip.text = element_text(size = 10),
+      plot.title = element_text(size = 15),
+      plot.subtitle = element_text(size = 10)
+    )
+}
+
+if (nrow(unsupervised_metrics)) {
+  print(plot_sensitivity(unsupervised_metrics, "Unsupervised"))
+}
+if (nrow(supervised_metrics)) {
+  print(plot_sensitivity(supervised_metrics, "Supervised"))
+}
+```
+
+# Inspect complete results and object structure
+
+The full ReCAP objects are saved in the scenario-specific folders under `RESULTS_DIR`. This section inspects the baseline object so that the exact structure of the installed ReCAP version can be checked before adding more specialised metrics or plots.
+
+```{r inspect-results}
+if (RUN_UNSUPERVISED && length(unsupervised_runs)) {
+  baseline_unsup <- unsupervised_runs[[which(vapply(scenarios, function(x) x$scenario == "baseline", logical(1)))[1]]]$result
+  if (!inherits(baseline_unsup, "recap_sensitivity_error")) {
+    cat("Unsupervised result elements:\n")
+    print(names(baseline_unsup))
+    cat("\nStructure of sample_groups:\n")
+    str(baseline_unsup$sample_groups, max.level = 2)
+    cat("\nStructure of conserved_regions:\n")
+    str(baseline_unsup$conserved_regions, max.level = 2)
+  }
+}
+
+if (RUN_SUPERVISED && length(supervised_runs)) {
+  baseline_sup <- supervised_runs[[which(vapply(supervised_scenarios, function(x) x$scenario == "baseline", logical(1)))[1]]]$result
+  if (!inherits(baseline_sup, "recap_sensitivity_error")) {
+    cat("Supervised result elements:\n")
+    print(names(baseline_sup))
+    cat("\nStructure of conserved_regions:\n")
+    str(baseline_sup$conserved_regions, max.level = 2)
+  }
+}
+```
+
+# Stability of sample groups and conserved-region identities
+
+Counts alone do not show whether the *same samples* remain together or whether
+the *same spatial regions* are retained. The following section therefore
+extracts identifiers from the returned objects and compares their identities
+with the baseline. Extraction is deliberately defensive because the exact
+nested structure of `sample_groups` and `conserved_regions` can vary between
+ReCAP versions. The detected tables are printed for inspection; if the
+required identifiers cannot be recognised, the corresponding identity-based
+metric is skipped rather than guessed.
+
+```{r identity-metrics-1, fig.width=25, fig.height=17, dpi=150, fig.retina=1, out.width="100%", fig.align="center"}
+# Extract one row per sample from ReCAP's connected_groups table.
+# In the current ReCAP output, each row contains a comma-separated `samples`
+# field and a `group_id` (G1, G2, ...).
+extract_group_membership <- function(res) {
+  sg <- res$sample_groups
+  if (is.null(sg)) return(data.frame())
+
+  if (is.list(sg) && !is.null(sg$connected_groups) &&
+      is.data.frame(sg$connected_groups)) {
+    cg <- sg$connected_groups
+    sample_col <- intersect(c("samples", "sample", "sample_ids"), names(cg))
+    group_col <- intersect(c("group_id", "group", "cluster"), names(cg))
+    if (length(sample_col) && length(group_col)) {
+      out <- dplyr::bind_rows(lapply(seq_len(nrow(cg)), function(i) {
+        ids <- unlist(strsplit(as.character(cg[[sample_col[1]]][i]), ",\\s*"))
+        ids <- trimws(ids)
+        ids <- ids[nzchar(ids)]
+        if (!length(ids)) return(NULL)
+        data.frame(sample = ids,
+                   group = as.character(cg[[group_col[1]]][i]),
+                   stringsAsFactors = FALSE)
+      }))
+      if (nrow(out)) return(dplyr::distinct(out))
+    }
+  }
+
+  # Fallback: derive components from the graph, preserving vertex names.
+  graph <- if (is.list(sg) && !is.null(sg$graph)) sg$graph else sg
+  if (inherits(graph, "igraph")) {
+    cc <- igraph::components(graph)
+    ids <- igraph::vertex_attr(graph, "name")
+    if (is.null(ids) || length(ids) != length(cc$membership)) {
+      stop("The sample_groups graph has no usable vertex 'name' attribute; use connected_groups$samples.")
+    }
+    return(data.frame(sample = as.character(ids),
+                      group = paste0("G", as.integer(cc$membership)),
+                      stringsAsFactors = FALSE))
+  }
+  data.frame()
+}
+
+# Standardise ReCAP conserved-region tables. In the current output the
+# identifiers are `region_id` and `group_id`; unsupervised tables additionally
+# contain mean_similarity/min_similarity, while supervised tables contain
+# conservation_score and n_samples.
+extract_conserved_table <- function(res) {
+  x <- res$conserved_regions
+  if (is.null(x)) return(data.frame())
+  if (is.data.frame(x) || is.matrix(x)) {
+    tab <- as.data.frame(x)
+    region_col <- intersect(c("region_id", "region", "grid_id", "bin_id"), names(tab))
+    group_col <- intersect(c("group_id", "group", "cluster"), names(tab))
+    if (!length(region_col)) return(data.frame())
+    out <- data.frame(region = as.character(tab[[region_col[1]]]),
+                      stringsAsFactors = FALSE)
+    if (length(group_col)) out$group <- as.character(tab[[group_col[1]]])
+    for (nm in intersect(c("mean_similarity", "min_similarity", "n_pairs",
+                           "conservation_score", "n_samples"), names(tab))) {
+      out[[nm]] <- tab[[nm]]
+    }
+    out <- out[!is.na(out$region) & nzchar(out$region), , drop = FALSE]
+    return(dplyr::distinct(out))
+  }
+  data.frame()
+}
+
+adjusted_rand_index <- function(a, b) {
+  keep <- !is.na(a) & !is.na(b)
+  a <- as.character(a[keep]); b <- as.character(b[keep])
+  if (length(a) < 2) return(NA_real_)
+  tab <- table(a, b)
+  choose2 <- function(x) x * (x - 1) / 2
+  sum_cells <- sum(choose2(tab))
+  sum_rows <- sum(choose2(rowSums(tab)))
+  sum_cols <- sum(choose2(colSums(tab)))
+  total <- choose2(length(a))
+  expected <- sum_rows * sum_cols / total
+  denom <- 0.5 * (sum_rows + sum_cols) - expected
+  if (denom == 0) return(NA_real_)
+  (sum_cells - expected) / denom
+}
+
+# Extract per-scenario identity tables from the in-memory results.
+get_run_result <- function(runs, scenario) {
+  if (!length(runs)) return(NULL)
+  idx <- which(vapply(runs, function(z) {
+    !is.null(z$metrics$scenario) && identical(z$metrics$scenario[1], scenario)
+  }, logical(1)))
+  if (!length(idx)) return(NULL)
+  z <- runs[[idx[1]]]$result
+  if (inherits(z, "recap_sensitivity_error")) NULL else z
+}
+
+unsup_group_assignments <- bind_rows(lapply(unsupervised_runs, function(run) {
+  if (is.null(run$metrics$scenario) || run$metrics$status[1] != "OK") return(NULL)
+  tab <- extract_group_membership(run$result)
+  if (!nrow(tab)) return(NULL)
+  tab$scenario <- run$metrics$scenario[1]
+  tab
+}))
+
+# Extract the sample-pair similarities used to build the unsupervised graph.
+unsup_sample_edges <- bind_rows(lapply(unsupervised_runs, function(run) {
+  if (is.null(run$metrics$scenario) || run$metrics$status[1] != "OK") return(NULL)
+  sg <- run$result$sample_groups
+  if (!is.list(sg) || is.null(sg$edge_table) || !is.data.frame(sg$edge_table)) return(NULL)
+  tab <- sg$edge_table
+  required <- c("sample1", "sample2", "similarity")
+  if (!all(required %in% names(tab))) return(NULL)
+  tab <- tab[, required, drop = FALSE]
+  tab$scenario <- run$metrics$scenario[1]
+  tab
+}))
+
+unsup_conserved_ids <- bind_rows(lapply(unsupervised_runs, function(run) {
+  if (is.null(run$metrics$scenario) || run$metrics$status[1] != "OK") return(NULL)
+  tab <- extract_conserved_table(run$result)
+  if (!nrow(tab)) return(NULL)
+  tab$scenario <- run$metrics$scenario[1]
+  tab
+}))
+
+sup_conserved_ids <- bind_rows(lapply(supervised_runs, function(run) {
+  if (is.null(run$metrics$scenario) || run$metrics$status[1] != "OK") return(NULL)
+  tab <- extract_conserved_table(run$result)
+  if (!nrow(tab)) return(NULL)
+  tab$scenario <- run$metrics$scenario[1]
+  tab
+}))
+
+if (nrow(unsup_group_assignments)) {
+  cat("Detected unsupervised sample/group assignments:\n")
+  print(utils::head(unsup_group_assignments, 20))
+} else {
+  cat("Could not automatically recognise sample/group assignments in sample_groups.\n",
+      "Inspect the structure printed in Section 10 and adapt extract_group_membership().\n")
+}
+if (nrow(unsup_conserved_ids)) {
+  cat("Detected unsupervised conserved-region identifiers:\n")
+  print(utils::head(unsup_conserved_ids, 20))
+} else {
+  cat("Could not automatically recognise region identifiers in unsupervised conserved_regions.\n")
+}
+if (nrow(sup_conserved_ids)) {
+  cat("Detected supervised conserved-region identifiers:\n")
+  print(utils::head(sup_conserved_ids, 20))
+} else {
+  cat("Could not automatically recognise region identifiers in supervised conserved_regions.\n")
+}
+
+# Unsupervised: compare each scenario's partition with baseline using ARI.
+if (nrow(unsup_group_assignments)) {
+  ref_groups <- unsup_group_assignments %>%
+    dplyr::filter(scenario == "baseline") %>%
+    dplyr::distinct(sample, .keep_all = TRUE)
+  unsup_group_stability <- unsup_group_assignments %>%
+    dplyr::group_by(scenario) %>%
+    dplyr::summarise(
+      n_samples_assigned = dplyr::n_distinct(sample),
+      n_groups_detected = dplyr::n_distinct(group),
+      ARI_vs_baseline = {
+        current <- dplyr::cur_data()
+        common <- merge(ref_groups[, c("sample", "group")],
+                        current[, c("sample", "group")],
+                        by = "sample", suffixes = c("_baseline", "_scenario"))
+        adjusted_rand_index(common$group_baseline, common$group_scenario)
+      },
+      .groups = "drop"
+    )
+  write.csv(unsup_group_stability,
+            file.path(RESULTS_DIR, "unsupervised_group_stability.csv"),
+            row.names = FALSE)
+  kable_clean(unsup_group_stability, digits = 3,
+               caption = "Unsupervised sample-group stability (ARI relative to baseline)")
+
+  group_plot_data <- unsup_group_assignments %>%
+    dplyr::mutate(
+      scenario = factor(scenario, levels = unique(c("baseline",
+        unsup_group_assignments$scenario[unsup_group_assignments$scenario != "baseline"]))),
+      sample = factor(sample, levels = rev(unique(sample)))
+    )
+  print(
+    ggplot(group_plot_data, aes(x = scenario, y = sample, fill = group)) +
+      geom_tile(colour = "white", linewidth = 0.15) +
+      labs(title = "Unsupervised sample-group assignment across scenarios",
+           x = "Scenario", y = "Sample", fill = "Inferred group") +
+      theme_bw() +
+      theme(axis.text.x = element_text(angle = 60, hjust = 1, size = 8),
+            axis.text.y = element_text(size = 7),
+            plot.margin = margin(12, 18, 18, 12))
+  )
+
+# Show the sample pairs connected in the baseline graph, ranked by similarity.
+  if (nrow(unsup_sample_edges)) {
+    baseline_edges <- unsup_sample_edges %>%
+      dplyr::filter(scenario == "baseline") %>%
+      dplyr::arrange(dplyr::desc(similarity))
+    write.csv(unsup_sample_edges,
+              file.path(RESULTS_DIR, "unsupervised_sample_similarity_edges.csv"),
+              row.names = FALSE)
+    kable_clean(utils::head(baseline_edges, 30), digits = 3,
+                 caption = "Top connected sample pairs in the baseline unsupervised graph")
+    print(
+      ggplot(unsup_sample_edges,
+             aes(x = scenario, y = similarity)) +
+        geom_boxplot(outlier.size = 0.7) +
+        labs(title = "Similarity of connected sample pairs across scenarios",
+             x = "Scenario", y = "Pairwise sample similarity") +
+        theme_bw() +
+        theme(axis.text.x = element_text(angle = 60, hjust = 1, size = 8),
+              plot.margin = margin(12, 18, 18, 12))
+    )
+  }
+}
+```
+
+
+```{r identity-metrics-3, fig.width=25, fig.height=17, dpi=150, fig.retina=1, out.width="100%", fig.align="center"}
+# Compare conserved-region identities with baseline. Region IDs refer to the
+# common grid, so the correct key is group + region (not sample + region).
+region_overlap_summary <- function(tab, workflow_name) {
+  if (!nrow(tab) || !"scenario" %in% names(tab)) return(data.frame())
+  key_cols <- intersect(c("group", "region"), names(tab))
+  if (!"region" %in% key_cols) return(data.frame())
+  key <- function(z) do.call(paste, c(z[key_cols], sep = "::"))
+  baseline <- unique(key(tab[tab$scenario == "baseline", , drop = FALSE]))
+  if (!length(baseline)) return(data.frame())
+  # Grid region IDs are not directly comparable when n_grid changes.
+  # Exclude those scenarios from identity-overlap metrics.
+  comparable_scenarios <- unique(tab$scenario[!grepl("^n_grid_", tab$scenario)])
+  bind_rows(lapply(comparable_scenarios, function(s) {
+    current <- unique(key(tab[tab$scenario == s, , drop = FALSE]))
+    common <- intersect(baseline, current)
+    data.frame(
+      workflow = workflow_name, scenario = s,
+      n_identifiers = length(current),
+      n_baseline_identifiers = length(baseline),
+      n_shared_with_baseline = length(common),
+      retention_vs_baseline = length(common) / length(baseline),
+      jaccard_vs_baseline = if (length(union(baseline, current))) {
+        length(common) / length(union(baseline, current))
+      } else NA_real_,
+      stringsAsFactors = FALSE
+    )
+  }))
+}
+
+unsup_region_stability <- region_overlap_summary(unsup_conserved_ids, "unsupervised")
+sup_region_stability <- region_overlap_summary(sup_conserved_ids, "supervised")
+
+if (nrow(unsup_region_stability)) {
+  write.csv(unsup_region_stability,
+            file.path(RESULTS_DIR, "unsupervised_region_stability.csv"),
+            row.names = FALSE)
+  kable_clean(unsup_region_stability, digits = 3,
+               caption = "Unsupervised conserved-region identity overlap with baseline")
+  print(
+    ggplot(unsup_region_stability,
+           aes(x = reorder(scenario, retention_vs_baseline),
+               y = retention_vs_baseline)) +
+      geom_col() + coord_flip() +
+      scale_y_continuous(limits = c(0, 1)) +
+      labs(title = "Unsupervised conserved-region retention",
+           x = "Scenario", y = "Fraction of baseline identifiers retained") +
+      theme_bw()
+  )
+
+# Identity-level tile plot: each row is a region (optionally sample/group-specific),
+  # and filled tiles show in which scenario that exact identifier was retained.
+  id_cols <- intersect(c("group", "region"), names(unsup_conserved_ids))
+  unsup_region_presence <- unsup_conserved_ids
+  unsup_region_presence$region_key <- do.call(
+    paste, c(lapply(unsup_region_presence[id_cols], as.character), sep = "::")
+  )
+  unsup_region_presence <- unique(unsup_region_presence[, c("scenario", "region_key")])
+  unsup_region_presence <- unsup_region_presence[!grepl("^n_grid_", unsup_region_presence$scenario), , drop = FALSE]
+  # Similarity values of the conserved regions (the baseline panel makes the
+  # actual region IDs and their similarity scores directly inspectable).
+  if (all(c("mean_similarity", "group", "region") %in% names(unsup_conserved_ids))) {
+    print(
+      ggplot(unsup_conserved_ids,
+             aes(x = factor(region), y = mean_similarity, colour = group)) +
+        geom_point(size = 1.8, alpha = 0.8) +
+        facet_wrap(~ scenario, ncol = 1) +
+        labs(title = "Mean similarity of each conserved unsupervised region",
+             x = "Region ID", y = "Mean similarity", colour = "Sample group") +
+        theme_bw() +
+        theme(axis.text.x = element_text(angle = 90, hjust = 1, size = 7),
+              plot.margin = margin(12, 18, 18, 12))
+    )
+  }
+
+print(
+    ggplot(unsup_region_presence,
+           aes(x = scenario, y = region_key)) +
+      geom_tile(fill = "steelblue") +
+      labs(title = "Identity of unsupervised conserved regions across scenarios",
+           x = "Scenario", y = "Group/region identifier") +
+      theme_bw() +
+      theme(axis.text.x = element_text(angle = 60, hjust = 1, size = 7),
+            axis.text.y = element_blank(), axis.ticks.y = element_blank())
+  )
+}
+```
+
+
+```{r identity-metrics-6, fig.width=25, fig.height=17, dpi=150, fig.retina=1, out.width="100%", fig.align="center"}
+# Supervised: quantify conservation separately within each predefined group.
+# This requires a group label in conserved_regions. The denominator is the
+# baseline set of unique region IDs for that group.
+if (nrow(sup_conserved_ids) && "group" %in% names(sup_conserved_ids)) {
+  sup_group_region_stability <- bind_rows(lapply(
+    unique(sup_conserved_ids$group), function(g) {
+      gtab <- sup_conserved_ids[sup_conserved_ids$group == g, , drop = FALSE]
+      key_cols <- intersect(c("region"), names(gtab))
+      key <- function(z) do.call(paste, c(z[key_cols], sep = "::"))
+      ref <- unique(key(gtab[gtab$scenario == "baseline", , drop = FALSE]))
+      if (!length(ref)) return(NULL)
+      comparable_scenarios <- unique(gtab$scenario[!grepl("^n_grid_", gtab$scenario)])
+      bind_rows(lapply(comparable_scenarios, function(s) {
+        cur <- unique(key(gtab[gtab$scenario == s, , drop = FALSE]))
+        shared <- intersect(ref, cur)
+        data.frame(
+          group = g, scenario = s,
+          n_conserved = length(cur),
+          baseline_n = length(ref),
+          retained_n = length(shared),
+          retention = length(shared) / length(ref),
+          jaccard = if (length(union(ref, cur))) {
+            length(shared) / length(union(ref, cur))
+          } else NA_real_,
+          stringsAsFactors = FALSE
+        )
+      }))
+    }
+  ))
+  write.csv(sup_group_region_stability,
+            file.path(RESULTS_DIR, "supervised_region_stability_by_group.csv"),
+            row.names = FALSE)
+  kable_clean(sup_group_region_stability, digits = 3,
+               caption = "Supervised conserved-region stability within each group")
+
+print(
+    ggplot(sup_group_region_stability,
+           aes(x = scenario, y = retention, colour = group, group = group)) +
+      geom_line(linewidth = 0.7) + geom_point(size = 2) +
+      scale_y_continuous(limits = c(0, 1)) +
+      labs(title = "Supervised region retention within each group",
+           x = "Scenario", y = "Fraction of baseline regions retained",
+           colour = "Supervised group") +
+      theme_bw() +
+      theme(axis.text.x = element_text(angle = 60, hjust = 1, size = 8),
+              plot.margin = margin(12, 18, 18, 12))
+  )
+
+print(
+    ggplot(sup_group_region_stability,
+           aes(x = scenario, y = n_conserved, fill = group)) +
+      geom_col(position = "dodge") +
+      labs(title = "Number of conserved regions by supervised group",
+           x = "Scenario", y = "Number of unique conserved region identifiers",
+           fill = "Supervised group") +
+      theme_bw() +
+      theme(axis.text.x = element_text(angle = 60, hjust = 1, size = 8),
+              plot.margin = margin(12, 18, 18, 12))
+  )
+
+  # Compare the conservation-score distribution within each predefined group.
+  if ("conservation_score" %in% names(sup_conserved_ids)) {
+    # First collapse to one score per unique group-region pair. This avoids
+    # counting repeated table rows as independent conserved regions.
+    sup_score_by_region <- sup_conserved_ids %>%
+      dplyr::filter(!is.na(region), nzchar(region),
+                    is.finite(conservation_score)) %>%
+      dplyr::group_by(scenario, group, region) %>%
+      dplyr::summarise(
+        conservation_score = mean(conservation_score, na.rm = TRUE),
+        .groups = "drop"
+      )
+
+    sup_score_summary <- sup_score_by_region %>%
+      dplyr::group_by(scenario, group) %>%
+      dplyr::summarise(
+        n_regions = dplyr::n_distinct(region),
+        mean_conservation = mean(conservation_score, na.rm = TRUE),
+        median_conservation = stats::median(conservation_score, na.rm = TRUE),
+        .groups = "drop"
+      )
+    write.csv(sup_score_summary,
+              file.path(RESULTS_DIR, "supervised_conservation_score_summary.csv"),
+              row.names = FALSE)
+    kable_clean(sup_score_summary, digits = 3,
+                 caption = "Supervised conservation-score summary by group and scenario")
+    print(
+      ggplot(sup_score_summary,
+             aes(x = scenario, y = mean_conservation, colour = group, group = group)) +
+        geom_line(linewidth = 0.7) + geom_point(size = 2) +
+        labs(title = "Mean supervised conservation score by group",
+             x = "Scenario", y = "Mean conservation score", colour = "Group") +
+        theme_bw() +
+        theme(axis.text.x = element_text(angle = 60, hjust = 1, size = 8),
+              plot.margin = margin(12, 18, 18, 12))
+    )
+  }
+
+  # Exact region identity by scenario, separated by supervised group.
+  sup_id_cols <- intersect(c("region"), names(sup_conserved_ids))
+  sup_region_presence <- sup_conserved_ids
+  sup_region_presence$region_key <- do.call(
+    paste, c(lapply(sup_region_presence[sup_id_cols], as.character), sep = "::")
+  )
+  sup_region_presence <- unique(
+    sup_region_presence[, c("scenario", "group", "region_key")]
+  )
+  sup_region_presence <- sup_region_presence[!grepl("^n_grid_", sup_region_presence$scenario), , drop = FALSE]
+  print(
+    ggplot(sup_region_presence,
+           aes(x = scenario, y = region_key)) +
+      geom_tile(fill = "darkseagreen4") +
+      facet_wrap(~ group, scales = "free_y") +
+      labs(title = "Identity of supervised conserved regions across scenarios",
+           x = "Scenario", y = "Region identifier") +
+      theme_bw() +
+      theme(axis.text.x = element_text(angle = 60, hjust = 1, size = 7),
+            axis.text.y = element_blank(), axis.ticks.y = element_blank())
+  )
+} else {
+  cat("Within-group supervised retention could not be calculated automatically:\n",
+      "conserved_regions must expose both a region identifier and a group label.\n",
+      "Check the structure printed in Section 10 before interpreting this metric.\n")
+}
+
+```
+
+# Overall interpretation of the sensitivity analysis
+
+## Relative impact of the tested parameters
+
+The sensitivity analysis indicates that the tested parameters do not affect the results to the same extent. In particular, the magnitude of their impact depends on the output considered.
+
+Among the unsupervised scenarios, **spatial grid resolution (`n_grid`) has the largest effect on the number of conserved regions**. Increasing the grid resolution from 5 to 15 leads to an increase from 54 to 293 conserved-region entries in the reported run. These are row/entry counts, not necessarily counts of unique region IDs; use `n_unique_conserved_regions` and the identity tables for the latter. This is an expected consequence of defining a larger number of smaller spatial regions: the resulting counts are therefore not directly comparable across different grid resolutions. Importantly, this numerical variation does not necessarily indicate a corresponding change in the underlying biological patterns.
+
+The **regional similarity threshold (`similarity_threshold`) also affects the number of conserved regions**. Increasing the threshold from 0.70 to 0.90 reduces the number of conserved regions from 162 to 136, consistent with the expectation that stricter similarity requirements retain fewer regions.
+
+By comparison, changing the similarity representation or the relative contribution of cell-type and niche composition produces more limited changes in the number of conserved regions:
+- Using cell-type composition alone identifies 160 conserved regions, compared with 150 using niche composition alone and 157 using their combined representation.
+- Changing the relative weights assigned to cell-type and niche composition results in 154–161 conserved regions.
+
+The parameters involved in spatial neighbourhood and niche definition have comparatively limited effects on the number of conserved regions. Across the tested values, `k_knn` produces 153–156 regions, while `k_clusters` produces 151–162 regions.
+
+Finally, varying `threshold_global` between 0.60 and 0.80 does not substantially change the sample group assignments in the tested scenarios, indicating that the inferred unsupervised grouping is stable within this range.
+
+Overall, these results suggest that **`n_grid` and `similarity_threshold` have the greatest influence on the numerical output of the unsupervised analysis**, whereas the other tested parameters produce more limited changes in the number of conserved regions or preserve the inferred sample groups.
+
+## Numerical versus structural stability
+
+Changes in the number of conserved regions should not be considered sufficient evidence of instability on their own. Two scenarios may identify a similar number of regions while retaining different spatial regions, or may identify different numbers of regions while preserving the same underlying sample relationships.
+
+For this reason, the sensitivity analysis also considers structural stability:
+
+- **Sample group stability:** the unsupervised sample assignments remain unchanged across the tested values of `threshold_global`, supporting the robustness of the inferred sample grouping within the explored parameter range.
+- **Region identity stability:** region overlap and retention provide additional information beyond the total number of conserved regions. These metrics help determine whether different parameter settings identify the same spatial regions.
+- **Similarity stability:** changes in mean and median similarity scores indicate whether the strength of the inferred spatial similarities is sensitive to parameter selection.
+
+These complementary measures are important when interpreting the effect of parameters such as `n_grid`, for which the number and spatial definition of regions change together.
+
+## Supervised analysis
+
+In the supervised analysis, the main conclusions are preserved across the tested scenarios. In particular, the region-retention analysis shows that all baseline regions are retained in the comparable scenarios (retention = 1 for both High_Cl3 and Low_Cl3).
+
+The number of conserved-region entries nevertheless changes with spatial grid resolution, increasing from 39 at `n_grid = 5` to 214 at `n_grid = 15`, compared with 112 in the baseline scenario. These entry counts should not be described as unique region counts unless confirmed by `n_unique_conserved_regions`. As in the unsupervised analysis, this reflects the different spatial resolution and should not be interpreted directly as a change in biological conservation.
+
+Importantly, the conservation scores remain consistently higher in High_Cl3 than in Low_Cl3 across the tested scenarios. Thus, although the numerical values may vary, the main supervised comparison is preserved.
+
+## Overall conclusions
+
+Taken together, the sensitivity analysis supports the following conclusions:
+
+1. **Spatial grid resolution (`n_grid`) is the parameter with the strongest effect on the number of region entries**, in both unsupervised and supervised analyses. Results obtained at different resolutions should therefore be interpreted in the context of the corresponding spatial discretisation.
+2. **The regional similarity threshold (`similarity_threshold`) influences the number of conserved regions**, with stricter thresholds leading to fewer retained regions.
+3. **Changes in `k_knn`, `k_clusters`, similarity representation and combination weights have more limited effects** on the number of conserved regions within the tested ranges.
+4. **Unsupervised sample group assignments are stable across the tested `threshold_global` values**, suggesting that the inferred sample-level structure is not strongly dependent on this parameter within the explored range.
+5. **The main supervised conclusion is preserved across the tested scenarios**, with higher conservation scores in High_Cl3 than in Low_Cl3 and complete retention of baseline regions in the comparable scenarios.
+
+Overall, the results indicate that the main conclusions of the analysis are reasonably robust to the tested parameter variations. However, spatial resolution and regional similarity stringency have a greater influence on the numerical definition of conserved regions and should be explicitly considered when selecting the final parameter configuration.
+
+The baseline parameter values should therefore be retained or modified based on the intended spatial resolution and biological question, rather than selected solely to maximise the number of conserved regions or the similarity scores.
+
+
+# Files generated
+
+The analysis writes the following files to `RESULTS_DIR`:
+
+- `unsupervised_sensitivity_metrics.csv`: summary metrics for each unsupervised scenario;
+- `supervised_sensitivity_metrics.csv`: summary metrics for each supervised scenario;
+- `unsupervised_group_stability.csv`: ARI and group counts relative to the baseline;
+- `unsupervised_region_stability.csv`: overlap/retention of unsupervised region identifiers;
+- `supervised_region_stability_by_group.csv`: within-group conserved-region retention and Jaccard overlap (when group and region IDs are exposed by the result object);
+- `supervised_conservation_score_summary.csv`: mean and median conservation scores by supervised group and scenario (when the score is present in `conserved_regions`);
+- `unsupervised_sample_similarity_edges.csv`: sample-pair similarities used to construct the unsupervised graph (when the expected edge table is available);
+- one `result_<scenario>.rds` file per run, containing the complete ReCAP result object;
+- the scenario-specific output folders, which preserve the inputs and outputs of each run.
+
