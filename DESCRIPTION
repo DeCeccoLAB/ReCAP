@@ -1,0 +1,28 @@
+Package: ReCAP
+Title: An R framework for spatial reconstruction and cross-sample pattern comparison
+Version: 0.0.0.9000
+Authors@R: 
+    person("Nicole", "Farina", , "nicole.farina@istitutotumori.mi.it", role = c("aut", "cre"))
+Description: Pipeline for spatial transcriptomics analysis combining Bulk2Space,
+    niche detection and spatial similarity to identify conserved tissue patterns across samples.
+License: MIT + file LICENSE
+Encoding: UTF-8
+Depends: R (>= 4.1.0)
+LazyData: true
+Imports:
+    dplyr,
+    ggplot2,
+    tidyr,
+    igraph,
+    FNN,
+    jsonlite,
+    processx,
+    rlang
+Suggests:
+    BiocStyle,
+    knitr,
+    rmarkdown,
+    testthat (>= 3.0.0)
+VignetteBuilder: knitr
+Config/testthat/edition: 3
+Config/roxygen2/version: 8.1.2

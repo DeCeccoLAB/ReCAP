@@ -1,0 +1,352 @@
+---
+title: "ReCAP workflow"
+author: "Nicole Farina"
+date: "`r Sys.Date()`"
+output:
+  BiocStyle::html_document:
+    toc: true
+    toc_float: true
+vignette: >
+  %\VignetteIndexEntry{ReCAP workflow}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r echo=FALSE}
+knitr::opts_chunk$set( collapse = TRUE, comment = "#>", warning = FALSE, message = FALSE, fig.width = 7, fig.height = 6 )
+```
+
+# Introduction
+ReCAP provides supervised and unsupervised workflows for identifying
+spatially conserved patterns across multiple samples.
+
+Both workflows can start from bulk transcriptomic profiles and use
+Bulk2Space to generate spatially resolved single-cell data. Alternatively,
+previously generated Bulk2Space outputs can be supplied directly by using
+the "existing" input mode.
+
+This vignette demonstrates both workflows using the example datasets
+distributed with the package.
+
+# Example data
+
+The examples presented in this vignette are based on publicly available transcriptomic datasets from patients with head and neck squamous cell carcinoma (HNSCC).
+
+## Bulk transcriptomic data
+
+The bulk RNA-seq data were obtained from the **GEO** accession **GSE192464** and consist of gene expression profiles from **19 patients with HNSCC**. Only baseline samples, collected prior to treatment initiation, were included in the analyses presented in this vignette. Each patient is provided as an individual expression matrix, matching the input format required by `ReCAP`.
+
+## Single-cell transcriptomic data
+
+The single-cell reference was derived from the publicly available **GEO** dataset **GSE181919**, which contains single-cell RNA sequencing profiles from **37 tissue specimens** spanning the progression of head and neck squamous cell carcinoma. The dataset includes surrounding normal tissue, leukoplakia, primary tumors, and lymph node metastases, providing a comprehensive representation of malignant, stromal, and immune cell populations across multiple anatomical subsites of the head and neck.
+
+## Spatial transcriptomic data
+
+The spatial transcriptomic reference was obtained from the publicly available **GEO** dataset **GSE208253**. This dataset comprises **10x Genomics Visium** spatial transcriptomic profiles generated from **HPV-negative oral squamous cell carcinoma (OSCC)** specimens and was used as the spatial reference for the Bulk2Space deconvolution step.
+
+To facilitate reproducibility while keeping the package lightweight, a reduced set of precomputed Bulk2Space outputs is also distributed with the package. These files allow the downstream ReCAP workflows to be demonstrated using `input_mode = "existing"` without rerunning the computationally intensive Bulk2Space analysis.
+
+# Unsupervised Analysis
+
+```{r}
+library(ReCAP)
+```
+
+## Running the pipeline from bulk transcriptomic data
+
+The `run_unsupervised_pipeline()` function supports two input modes. When `input_mode = "bulk"`, Bulk2Space is first executed to generate pseudo-spatial representations from bulk transcriptomic profiles. These reconstructed spatial maps are then used as input for the complete ReCAP workflow.
+
+The main parameters controlling the analysis are described below.
+
+### Input and output parameters
+
+* **`bulk_dir`**: directory containing one bulk transcriptomic profile per sample, stored as individual CSV files.
+* **`sc_data`** and **`sc_meta`**: single-cell reference expression matrix and the corresponding cell annotation table.
+* **`st_data`** and **`st_meta`**: spatial transcriptomics reference expression matrix and spatial coordinates.
+* **`out_dir`**: directory where Bulk2Space outputs and all downstream ReCAP results will be saved.
+* **`input_mode`**: analysis mode. Use `"bulk"` to execute Bulk2Space directly from bulk transcriptomic data, or `"existing"` to reuse previously generated Bulk2Space outputs.
+* **`python_path`**: path to the Python executable of the environment where Bulk2Space is installed.
+* **`script_run`**: path to the `bulk2space_run.py` script distributed with the package.
+
+### Spatial niches
+
+ReCAP can optionally incorporate **spatial niches**, which describe the local cellular microenvironment surrounding each cell.
+
+For every cell, the algorithm identifies its *k* nearest spatial neighbors according to their Euclidean distance. The focal cell and its neighboring cells are then used to compute the relative abundance of each cell type within the local neighborhood. These neighborhood composition vectors are subsequently clustered using k-means clustering, with each cluster representing a recurrent local microenvironment, referred to as a **spatial niche**.
+
+Spatial niches therefore capture recurring patterns of local cellular organization rather than individual cell identities.
+
+### Niche and similarity parameters
+
+* **`run_niche`** *(default = `TRUE`)*: whether to infer spatial niches and include them in the downstream analyses.
+* **`k_knn`** *(default = `20`)*: number of nearest neighboring cells used to define each local neighborhood.
+* **`k_clusters`** *(default = `8`)*: number of neighborhood clusters used to define spatial niches.
+* **`similarity_method`** *(default = `"combined"`)*: strategy used to compare spatial regions across samples. Available options are `"cell"` (cell-type composition only), `"niche"` (niche composition only), and `"combined"` (weighted combination of both).
+* **`w_cell`** *(default = `0.5`)*: weight assigned to the cell-type similarity component when `similarity_method = "combined"`.
+* **`w_niche`** *(default = `0.5`)*: weight assigned to the niche similarity component when `similarity_method = "combined"`.
+* **`similarity_threshold`** *(default = `0.80`)*: minimum similarity required for two spatial regions to be considered conserved across samples. Increasing this threshold makes the definition of conserved regions more stringent.
+* **`threshold_global`** *(default = `0.70`)*: minimum sample-level similarity required to connect samples during unsupervised group identification. Higher values result in more stringent sample grouping.
+
+When `similarity_method = "combined"`, the final similarity score is computed as a weighted combination of cell-type and niche similarities. By default, both components contribute equally (`w_cell = 0.5`, `w_niche = 0.5`), although these weights can be adjusted according to the biological question of interest.
+
+### Visualization parameters
+
+Several optional arguments control the generation of graphical outputs:
+
+* **`run_plot_samples`** *(default = `TRUE`)*: generate spatial visualizations for each individual sample.
+* **`plot_mode`** *(default = `"all"`)*: specifies which sample-level visualizations should be generated.
+* **`run_plot_group_composition`** *(default = `TRUE`)*: generate composition plots summarizing conserved spatial regions across inferred sample groups.
+* **`composition_by`** *(default = `"cell"`)*: determines whether group compositions are summarized using cell types or spatial niches.
+* **`composition_n_pixels`** *(default = `100`)*: number of pixels used to discretize the spatial grid for composition visualization.
+* **`plot_show`** *(default = `TRUE`)*: display plots interactively during execution.
+* **`plot_save`** *(default = `TRUE`)*: save all generated plots to disk.
+* **`plot_out_dir`**: directory where plots are written when `plot_save = TRUE`.
+
+Additional parameters controlling advanced aspects of the analysis are available and are fully documented in the function help page (`?run_unsupervised_pipeline`).
+
+Because Bulk2Space requires an external Python environment and is computationally intensive, the following example is provided for illustration only and is therefore **not evaluated** during vignette compilation.
+
+
+```{r unsupervised_bulk, eval=FALSE}
+
+res_new <- run_unsupervised_pipeline(
+
+  bulk_dir = system.file(
+    "extdata",
+    "example_bulk",
+    package = "ReCAP"
+  ),
+
+  sc_data = system.file(
+    "extdata",
+    "example_reference",
+    "sc_data.csv",
+    package = "ReCAP"
+  ),
+
+  sc_meta = system.file(
+    "extdata",
+    "example_reference",
+    "sc_meta.csv",
+    package = "ReCAP"
+  ),
+
+  st_data = system.file(
+    "extdata",
+    "example_reference",
+    "st_data.csv",
+    package = "ReCAP"
+  ),
+
+  st_meta = system.file(
+    "extdata",
+    "example_reference",
+    "st_meta.csv",
+    package = "ReCAP"
+  ),
+
+  out_dir = tempdir(),
+  input_mode = "bulk",
+
+  python_path = "/path/to/python",
+
+  script_run = system.file(
+    "python",
+    "bulk2space_run.py",
+    package = "ReCAP"
+  ),
+
+  run_niche = TRUE,
+
+  similarity_method = "combined",
+  w_cell = 0.5,
+  w_niche = 0.5,
+
+  run_plot_samples = TRUE,
+  plot_mode = "all",
+
+  run_plot_group_composition = TRUE,
+  composition_by = "cell",
+  composition_n_pixels = 100,
+
+  plot_show = FALSE,
+  plot_save = TRUE,
+  plot_out_dir = file.path(tempdir(), "plots")
+)
+```
+
+
+## Using precomputed Bulk2Space outputs
+
+A complete Bulk2Space run generates a separate output directory for each processed sample. The standard output files include:
+
+* **`*_generate_sc_meta.csv`**: metadata associated with the single cells generated from the bulk transcriptomic profile;
+* **`*_generate_sc_data.csv`**: gene expression matrix for the generated single cells;
+* **`*_df_meta.csv`**: metadata for the spatially deconvolved cells, including cell annotations and reconstructed spatial coordinates;
+* **`*_df_data.csv`**: gene expression matrix for the spatially deconvolved cells.
+
+The generated and deconvolved expression matrices can be very large, particularly when several samples and thousands of genes are analyzed. Including the complete Bulk2Space output for all example samples would therefore substantially increase the size of the package.
+
+The current downstream ReCAP workflows use the information contained in the `*_df_meta.csv` files to reconstruct sample-level spatial data, assign cells to regions, infer spatial niches, and calculate regional composition and conservation. The corresponding expression matrices and generated-cell files are not required for these downstream steps.
+
+For this reason, the reduced example dataset distributed with `ReCAP` contains only the `*_df_meta.csv` file for each sample. When the remaining Bulk2Space output files are absent, `load_bulk_results()` issues a warning but does not interrupt execution, provided that at least one valid `*_df_meta.csv` file is available.
+
+The following analysis uses these reduced precomputed outputs through `input_mode = "existing"`. In this mode, the computationally intensive Bulk2Space generation and deconvolution steps are skipped, while the downstream ReCAP workflow is executed normally.
+
+```{r run-unsupervised-existing}
+bulk2space_output_dir <- system.file(
+  "extdata",
+  "example_bulk2space_output",
+  package = "ReCAP"
+)
+
+res_unsupervised <- run_unsupervised_pipeline(
+  out_dir = bulk2space_output_dir,
+  input_mode = "existing",
+
+  run_niche = TRUE,
+  k_knn = 20,
+  k_clusters = 8,
+
+  n_grid = 10,
+
+  similarity_method = "combined",
+  similarity_threshold = 0.8,
+  threshold_global = 0.7,
+  w_cell = 0.5,
+  w_niche = 0.5,
+
+  run_plot_samples = TRUE,
+  plot_mode = "all",
+
+  run_plot_groups = TRUE,
+
+  run_plot_group_composition = TRUE,
+  composition_by = "auto",
+  composition_n_pixels = 100,
+
+  plot_show = TRUE,
+  plot_save = FALSE
+)
+```
+
+
+```{r}
+res_unsupervised$sample_groups$connected_groups
+```
+
+# Supervised Anlysis
+
+## Running the pipeline with user-defined sample groups
+
+The run_supervised_pipeline() function performs the ReCAP analysis using user-defined sample groups. Unlike the unsupervised workflow, no sample clustering is performed. Instead, samples are assigned to predefined groups through the sample_labels argument, allowing direct comparison of spatial organization between biologically or clinically relevant groups.
+
+As in the unsupervised workflow, the function supports both input_mode = "bulk" and input_mode = "existing" and shares the same parameters controlling Bulk2Space execution, spatial niche inference, similarity computation, and visualization. These parameters are described in the previous section and in the function help page (?run_supervised_pipeline).
+
+## Supervised-specific parameter
+
+The main parameter specific to the supervised workflow is:
+
+**`sample_labels`**: named vector assigning each sample to a predefined group. The vector names must correspond to the sample identifiers, while the values define the groups used throughout the analysis.
+
+The example below divides samples into High_Cl3 and Low_Cl3 groups according to the median value of the Cl3 signature. In practice, any user-defined grouping can be provided, such as molecular subtypes, treatment response, clinical stage, or experimental condition.
+
+```{r}
+cl3_labels <- data.frame(
+  UniqueID = c(
+    "100896670175_E",
+    "100896670175_B",
+    "100896670186_A",
+    "100896670094_D",
+    "100896670177_D",
+    "100896670177_G",
+    "100896670181_A",
+    "100896670177_A",
+    "100896670094_G",
+    "100896670186_G",
+    "100896670186_I",
+    "100896670166_K",
+    "100896670175_H",
+    "100896670181_D",
+    "100896670106_I",
+    "100896670106_B",
+    "100896670186_K",
+    "100896670106_E",
+    "100896670181_J"
+  ),
+  Cl3 = c(
+    0.174089755,
+    0.222989556,
+    0.299947508,
+    0.211918624,
+    0.179953214,
+    0.102425168,
+    0.102945082,
+    0.324888344,
+    0.176171959,
+    0.185364350,
+    0.077943035,
+    0.217089644,
+    0.244085880,
+    0.026740846,
+    0.079131323,
+    0.039705074,
+    0.079500874,
+    0.141719218,
+    0.100740121
+  ),
+  stringsAsFactors = FALSE
+)
+```
+
+
+```{r echo=FALSE, results='hide'}
+median_cl3 <- median(cl3_labels$Cl3)
+
+cl3_labels$Group <- ifelse(
+  cl3_labels$Cl3 >= median_cl3,
+  "High_Cl3",
+  "Low_Cl3"
+)
+
+median_cl3
+
+knitr::kable(cl3_labels)
+
+
+sample_labels <- setNames(
+  cl3_labels$Group,
+  cl3_labels$UniqueID
+)
+
+sample_labels
+```
+
+For computational efficiency and reproducibility, the example provided in this vignette uses only the `existing` mode, where previously generated Bulk2Space outputs are directly used as input for the ReCAP analysis.
+
+```{r}
+res_supervised <- run_supervised_pipeline(
+  out_dir = bulk2space_output_dir,
+  input_mode = "existing",
+
+  sample_labels = sample_labels,
+
+  run_niche = TRUE,
+  k_knn = 20,
+  k_clusters = 8,
+
+  n_grid = 10,
+
+  similarity_method = "combined",
+  w_cell = 0.5,
+  w_niche = 0.5,
+
+  run_plot_samples = TRUE,
+  plot_mode = "all",
+  plot_show = TRUE,
+  plot_save = FALSE,
+
+  run_plot_groups = TRUE
+)
+```
+
