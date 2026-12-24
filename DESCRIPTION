@@ -7,7 +7,7 @@ Description: Pipeline for spatial transcriptomics analysis combining Bulk2Space,
     niche detection and spatial similarity to identify conserved tissue patterns across samples.
 License: MIT + file LICENSE
 Encoding: UTF-8
-Depends: R (>= 4.1.0)
+Depends: R (>= 4.1.2)
 LazyData: true
 Imports:
     dplyr,
